@@ -96,7 +96,6 @@ impl Server {
         let (shutdown_tx, _) = broadcast::channel(1);
         let server_device_id = bronze_monkey::identity::generate_device_id();
 
-        let mut engine = Engine::new();
         let core = DeviceCore {
             device_id: server_device_id,
             device_name: "RetouchedServer".into(),
@@ -107,13 +106,7 @@ impl Server {
                 reliable_port: config.registry_port() as i32,
             }),
         };
-        engine.init_local_device(core);
-        engine
-            .configure(bronze_monkey::config::EngineConfig {
-                server: true,
-                ..Default::default()
-            })
-            .expect("a server needs nothing a config can be missing");
+        let engine = Engine::new(core).expect("a server device has a type");
 
         let state = Arc::new(ServerState {
             engine: Mutex::new(engine),
