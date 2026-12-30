@@ -13,11 +13,13 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get, post};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::shared_state::ServerStatus;
+use crate::tcp;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
@@ -25,6 +27,7 @@ use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
@@ -91,10 +94,11 @@ struct PortAssignment {
 }
 
 struct ClientSession {
+    left: watch::Sender<bool>,
     game_listener: Mutex<Option<TcpListener>>,
     game_ready: Notify,
-    registry_tcp: Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>,
-    game_tcp_write: Arc<Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+    registry_tcp: Mutex<Option<OwnedWriteHalf>>,
+    game_tcp: Mutex<Option<OwnedWriteHalf>>,
     game_remote_addr: Mutex<Option<std::net::IpAddr>>,
     game_udp_port: Mutex<Option<u16>>,
     game_udp_socket: UdpSocket,
@@ -104,14 +108,61 @@ impl ClientSession {
     async fn new() -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let game_udp_socket = UdpSocket::bind("0.0.0.0:0").await?;
         Ok(Arc::new(Self {
+            left: watch::Sender::new(false),
             game_listener: Mutex::new(None),
             game_ready: Notify::new(),
             registry_tcp: Mutex::new(None),
-            game_tcp_write: Arc::new(Mutex::new(None)),
+            game_tcp: Mutex::new(None),
             game_remote_addr: Mutex::new(None),
             game_udp_port: Mutex::new(None),
             game_udp_socket,
         }))
+    }
+
+    fn leave(&self) {
+        self.left.send_replace(true);
+    }
+
+    async fn has_left(&self) {
+        let _ = self.left.subscribe().wait_for(|left| *left).await;
+    }
+
+    async fn hold<T>(&self, slot: &Mutex<Option<T>>, value: T) {
+        let mut slot = slot.lock().await;
+        if !*self.left.borrow() {
+            *slot = Some(value);
+        }
+    }
+
+    async fn forward(
+        &self,
+        slot: &Mutex<Option<OwnedWriteHalf>>,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        let write = async {
+            match slot.lock().await.as_mut() {
+                Some(tcp) => tcp.write_all(data).await,
+                None => Ok(()),
+            }
+        };
+        tokio::select! {
+            result = write => result,
+            _ = self.has_left() => Ok(()),
+        }
+    }
+
+    async fn release_when_left(self: Arc<Self>, pc: Arc<RTCPeerConnection>) {
+        self.has_left().await;
+        log::info!("Web client left, cleaning up its session");
+        self.game_listener.lock().await.take();
+        for slot in [&self.registry_tcp, &self.game_tcp] {
+            if let Some(mut tcp) = slot.lock().await.take() {
+                let _ = tcp.shutdown().await;
+            }
+        }
+        if let Err(e) = pc.close().await {
+            log::debug!("Closing the peer connection: {}", e);
+        }
     }
 }
 
@@ -233,11 +284,23 @@ async fn create_peer_connection(
         ..Default::default()
     };
 
-    let pc = state.webrtc_api.new_peer_connection(config).await?;
-    let pc = Arc::new(pc);
-
     let session = ClientSession::new().await?;
+    let pc = Arc::new(state.webrtc_api.new_peer_connection(config).await?);
+    tokio::spawn(session.clone().release_when_left(pc.clone()));
 
+    let answer = answer_offer(state, offer_req, &pc, &session).await;
+    if answer.is_err() {
+        session.leave();
+    }
+    answer
+}
+
+async fn answer_offer(
+    state: BridgeState,
+    offer_req: OfferRequest,
+    pc: &RTCPeerConnection,
+    session: &Arc<ClientSession>,
+) -> Result<AnswerResponse, Box<dyn std::error::Error + Send + Sync>> {
     let state_for_dc = state.clone();
     let session_for_dc = session.clone();
     pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
@@ -255,31 +318,18 @@ async fn create_peer_connection(
     }));
 
     let session_for_state = session.clone();
-    let pc_for_state = Arc::downgrade(&pc);
     pc.on_peer_connection_state_change(Box::new(move |state| {
-        let sess = session_for_state.clone();
-        let pc_weak = pc_for_state.clone();
-        Box::pin(async move {
-            use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-            log::info!("Peer connection state: {:?}", state);
-            if state == RTCPeerConnectionState::Failed
-                || state == RTCPeerConnectionState::Closed
-                || state == RTCPeerConnectionState::Disconnected
-            {
-                log::info!("Peer connection {:?}: cleaning up client session", state);
-                let _ = sess.game_listener.lock().await.take();
-                if let Some(mut tcp) = sess.registry_tcp.lock().await.take() {
-                    log::info!("Shutting down registry TCP for disconnected WebRTC client");
-                    let _ = tcp.shutdown().await;
-                }
-                if let Some(mut tcp) = sess.game_tcp_write.lock().await.take() {
-                    let _ = tcp.shutdown().await;
-                }
-                if let Some(pc) = pc_weak.upgrade() {
-                    let _ = pc.close().await;
-                }
-            }
-        })
+        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+        log::info!("Peer connection state: {:?}", state);
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed
+                | RTCPeerConnectionState::Closed
+                | RTCPeerConnectionState::Disconnected
+        ) {
+            session_for_state.leave();
+        }
+        Box::pin(async {})
     }));
 
     let offer = RTCSessionDescription::offer(offer_req.sdp)?;
@@ -374,101 +424,105 @@ async fn setup_registry_channel(
     state: BridgeState,
     session: Arc<ClientSession>,
 ) {
+    // a browser that leaves properly closes its channels which can be known
+    // without this it takes time to realize
+    let session_for_close = session.clone();
+    dc.on_close(Box::new(move || {
+        session_for_close.leave();
+        Box::pin(async {})
+    }));
+
     let dc_for_open = dc.clone();
-    let state_for_open = state.clone();
-
     dc.on_open(Box::new(move || {
-        let dc = dc_for_open.clone();
-        let state = state_for_open.clone();
-        let session = session.clone();
-
         Box::pin(async move {
-            log::info!("Registry data channel opened");
-
-            let Some(tcp) = reach_registry(&state, &dc).await else {
-                return;
-            };
-            let (mut tcp_read, tcp_write) = tcp.into_split();
-
-            let game_listener: TcpListener = match TcpListener::bind("0.0.0.0:0").await {
-                Ok(l) => l,
-                Err(e) => {
-                    log::error!("Failed to bind game listener: {}", e);
-                    return;
-                }
-            };
-            let game_port = game_listener.local_addr().unwrap().port();
-            log::info!("Allocated game proxy port {} for this client", game_port);
-
-            *session.game_listener.lock().await = Some(game_listener);
-            session.game_ready.notify_waiters();
-
-            *session.registry_tcp.lock().await = Some(tcp_write);
-
-            let sess_for_msg = session.clone();
-            dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                let sess = sess_for_msg.clone();
-                Box::pin(async move {
-                    let mut slot = sess.registry_tcp.lock().await;
-                    if let Some(ref mut w) = *slot {
-                        if let Err(e) = w.write_all(&msg.data).await {
-                            log::error!("Registry TCP write error: {}", e);
-                        }
-                    }
-                })
-            }));
-
-            let pa = PortAssignment {
-                msg_type: "port_assignment".into(),
-                port: game_port,
-                host: state.announce_host.clone(),
-            };
-            if let Ok(json) = serde_json::to_string(&pa) {
-                log::info!("Sending port_assignment to client: {}", json);
-                let json_bytes = bytes::Bytes::from(json.into_bytes());
-                if let Err(e) = dc.send(&json_bytes).await {
-                    log::error!("Failed to send port_assignment: {}", e);
-                }
+            tokio::select! {
+                _ = open_registry_channel(dc_for_open, state, &session) => {}
+                _ = session.has_left() => {}
             }
-
-            let dc_for_tcp = dc.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    match tcp_read.read(&mut buf).await {
-                        Ok(0) => {
-                            log::info!("Registry TCP closed");
-                            break;
-                        }
-                        Ok(n) => {
-                            if dc_for_tcp
-                                .send(&bytes::Bytes::copy_from_slice(&buf[..n]))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Registry TCP read error: {}", e);
-                            break;
-                        }
-                    }
-                }
-            });
         })
     }));
 }
 
+async fn open_registry_channel(
+    dc: Arc<RTCDataChannel>,
+    state: BridgeState,
+    session: &Arc<ClientSession>,
+) {
+    log::info!("Registry data channel opened");
+
+    let Some(tcp) = reach_registry(&state, &dc).await else {
+        return;
+    };
+    let (mut tcp_read, tcp_write) = tcp.into_split();
+
+    let game_listener: TcpListener = match TcpListener::bind("0.0.0.0:0").await {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!("Failed to bind game listener: {}", e);
+            return;
+        }
+    };
+    let game_port = game_listener.local_addr().unwrap().port();
+    log::info!("Allocated game proxy port {} for this client", game_port);
+
+    session.hold(&session.game_listener, game_listener).await;
+    session.game_ready.notify_one();
+
+    session.hold(&session.registry_tcp, tcp_write).await;
+
+    let sess_for_msg = session.clone();
+    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+        let sess = sess_for_msg.clone();
+        Box::pin(async move {
+            if let Err(e) = sess.forward(&sess.registry_tcp, &msg.data).await {
+                log::error!("Registry TCP write error: {}", e);
+            }
+        })
+    }));
+
+    let pa = PortAssignment {
+        msg_type: "port_assignment".into(),
+        port: game_port,
+        host: state.announce_host.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&pa) {
+        log::info!("Sending port_assignment to client: {}", json);
+        let json_bytes = bytes::Bytes::from(json.into_bytes());
+        if let Err(e) = dc.send(&json_bytes).await {
+            log::error!("Failed to send port_assignment: {}", e);
+        }
+    }
+
+    let dc_for_tcp = dc.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match tcp_read.read(&mut buf).await {
+                Ok(0) => {
+                    log::info!("Registry TCP closed");
+                    break;
+                }
+                Ok(n) => {
+                    if dc_for_tcp
+                        .send(&bytes::Bytes::copy_from_slice(&buf[..n]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log::error!("Registry TCP read error: {}", e);
+                    break;
+                }
+            }
+        }
+    });
+}
+
 async fn setup_game_channel(dc: Arc<RTCDataChannel>, session: Arc<ClientSession>) {
-    let dc_for_open = dc.clone();
-
-    let tcp_write = session.game_tcp_write.clone();
-
-    let tw_for_msg = tcp_write.clone();
     let session_for_msg = session.clone();
     dc.on_message(Box::new(move |msg: DataChannelMessage| {
-        let tw = tw_for_msg.clone();
         let sess = session_for_msg.clone();
         Box::pin(async move {
             if !msg.data.is_empty() && msg.data[0] == b'{' {
@@ -477,11 +531,9 @@ async fn setup_game_channel(dc: Arc<RTCDataChannel>, session: Arc<ClientSession>
                         match ctrl.msg_type.as_str() {
                             "disconnect_game" => {
                                 log::info!("Game disconnect requested");
-                                let mut slot = tw.lock().await;
-                                if let Some(ref mut w) = *slot {
-                                    let _ = w.shutdown().await;
+                                if let Some(mut tcp) = sess.game_tcp.lock().await.take() {
+                                    let _ = tcp.shutdown().await;
                                 }
-                                *slot = None;
                                 return;
                             }
                             "set_game_udp_port" => {
@@ -496,94 +548,96 @@ async fn setup_game_channel(dc: Arc<RTCDataChannel>, session: Arc<ClientSession>
                     }
                 }
             }
-            let mut slot = tw.lock().await;
-            if let Some(ref mut w) = *slot {
-                if let Err(e) = w.write_all(&msg.data).await {
-                    log::error!("Game TCP write error: {}", e);
-                }
+            if let Err(e) = sess.forward(&sess.game_tcp, &msg.data).await {
+                log::error!("Game TCP write error: {}", e);
             }
         })
     }));
 
+    let dc_for_open = dc.clone();
     dc.on_open(Box::new(move || {
-        let dc = dc_for_open.clone();
-        let session = session.clone();
-        let tcp_write = tcp_write.clone();
         Box::pin(async move {
-            log::info!("Game data channel opened");
+            tokio::select! {
+                _ = relay_games(dc_for_open, &session) => {}
+                _ = session.has_left() => {}
+            }
+        })
+    }));
+}
 
-            let listener: TcpListener = loop {
-                {
-                    let mut slot = session.game_listener.lock().await;
-                    if let Some(l) = slot.take() {
-                        break l;
-                    }
-                }
-                log::info!("Game DC: waiting for registry to create game listener...");
-                session.game_ready.notified().await;
-            };
+/// Takes in one game connection after another for as long as the client stays.
+async fn relay_games(dc: Arc<RTCDataChannel>, session: &Arc<ClientSession>) {
+    log::info!("Game data channel opened");
 
-            let port = listener.local_addr().unwrap().port();
+    let listener: TcpListener = loop {
+        {
+            let mut slot = session.game_listener.lock().await;
+            if let Some(l) = slot.take() {
+                break l;
+            }
+        }
+        log::info!("Game DC: waiting for registry to create game listener...");
+        session.game_ready.notified().await;
+    };
 
+    let port = listener.local_addr().unwrap().port();
+
+    loop {
+        log::info!("Game DC: waiting for TCP connection on port {}...", port);
+
+        let (game_tcp, game_addr) = match listener.accept().await {
+            Ok((s, addr)) => {
+                log::info!("Game TCP connected from {}", addr);
+                (s, addr)
+            }
+            Err(e) => {
+                log::error!("Game listener accept error: {}", e);
+                return;
+            }
+        };
+
+        *session.game_remote_addr.lock().await = Some(game_addr.ip());
+
+        tcp::probe_when_idle(&game_tcp);
+        let (mut tcp_read, tcp_write) = game_tcp.into_split();
+
+        session.hold(&session.game_tcp, tcp_write).await;
+
+        let dc2 = dc.clone();
+        let session_for_relay = session.clone();
+        let relay = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
             loop {
-                log::info!("Game DC: waiting for TCP connection on port {}...", port);
-
-                let (game_tcp, game_addr) = match listener.accept().await {
-                    Ok((s, addr)) => {
-                        log::info!("Game TCP connected from {}", addr);
-                        (s, addr)
+                match tcp_read.read(&mut buf).await {
+                    Ok(0) => {
+                        log::info!("Game TCP closed");
+                        break;
                     }
-                    Err(e) => {
-                        log::error!("Game listener accept error: {}", e);
-                        return;
-                    }
-                };
-
-                *session.game_remote_addr.lock().await = Some(game_addr.ip());
-
-                let (mut tcp_read, tcp_write_half) = game_tcp.into_split();
-
-                *tcp_write.lock().await = Some(tcp_write_half);
-
-                let dc2 = dc.clone();
-                let tw_cleanup = tcp_write.clone();
-                let relay = tokio::spawn(async move {
-                    let mut buf = vec![0u8; 65536];
-                    loop {
-                        match tcp_read.read(&mut buf).await {
-                            Ok(0) => {
-                                log::info!("Game TCP closed");
-                                let closed_msg = bytes::Bytes::from(
-                                    r#"{"type":"game_closed"}"#.as_bytes().to_vec(),
-                                );
-                                let _ = dc2.send(&closed_msg).await;
-                                break;
-                            }
-                            Ok(n) => {
-                                if dc2
-                                    .send(&bytes::Bytes::copy_from_slice(&buf[..n]))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Game TCP read error: {}", e);
-                                break;
-                            }
+                    Ok(n) => {
+                        if dc2
+                            .send(&bytes::Bytes::copy_from_slice(&buf[..n]))
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                     }
-                    *tw_cleanup.lock().await = None;
-                });
-
-                let _ = relay.await;
-                *session.game_udp_port.lock().await = None;
-                *session.game_remote_addr.lock().await = None;
-                log::info!("Game relay ended: ready for next game connection");
+                    Err(e) => {
+                        log::error!("Game TCP read error: {}", e);
+                        break;
+                    }
+                }
             }
-        })
-    }));
+            let closed_msg = bytes::Bytes::from_static(br#"{"type":"game_closed"}"#);
+            let _ = dc2.send(&closed_msg).await;
+            session_for_relay.game_tcp.lock().await.take();
+        });
+
+        let _ = relay.await;
+        *session.game_udp_port.lock().await = None;
+        *session.game_remote_addr.lock().await = None;
+        log::info!("Game relay ended: ready for next game connection");
+    }
 }
 
 async fn setup_game_unreliable_channel(dc: Arc<RTCDataChannel>, session: Arc<ClientSession>) {
