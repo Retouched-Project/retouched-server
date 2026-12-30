@@ -11,6 +11,7 @@ pub enum ServerCommand {
 
 pub mod app_dirs;
 pub mod cert_gen;
+pub mod clients;
 pub mod config;
 #[cfg(feature = "gui")]
 pub mod gui;
@@ -24,6 +25,7 @@ pub mod server;
 pub mod setup;
 pub mod shared_state;
 pub mod single_instance;
+pub mod tcp;
 pub mod touchy_patcher;
 pub mod web_app_server;
 pub mod web_manager;
